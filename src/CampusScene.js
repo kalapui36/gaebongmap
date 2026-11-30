@@ -1,31 +1,33 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { Sky } from 'three/addons/objects/Sky.js'
-import {
-  samplePath,
-  makePose,
-  REFERENCE_ASPECT,
-  ORBIT_TARGET,
-  START_POSITION,
-  END_POSITION,
-  PATH_END,
-  MOTION_START,
-} from './cameraPath.js'
+import { samplePath, makePose, REFERENCE_ASPECT, ORBIT_TARGET, PATH_END } from './cameraPath.js'
 
 const DEG = Math.PI / 180
+const TAU = Math.PI * 2
 // 세로로 긴 화면에서 수평 시야각을 그대로 지키면 수직 시야각이 110°를 넘어 화면이 심하게 왜곡된다.
-// 수직 시야각을 이 값으로 제한하고, 조감 구간에서는 그만큼 카메라를 뒤로 물려 캠퍼스 전체가 들어오게 한다.
+// 수직 시야각을 이 값으로 제한하고, 조감에서는 그만큼 카메라를 뒤로 물려 캠퍼스 전체가 들어오게 한다.
 const MAX_VERTICAL_FOV = 84
 // 조감 구도를 세로 화면에 맞출 때 기준 프레임 가로 폭의 이 비율만 확보한다(가장자리의 주변 아파트는 일부 잘려도 됨).
 const FIT_COVERAGE = 0.85
-const RETURN_SPEED = 1.25 // 운동장으로 돌아갈 때는 조금 빠르게
-const BLEND_SECONDS = 1.4 // 사용자가 돌려 놓은 시점에서 경로로 부드럽게 합류하는 시간
 
-const smoothstep = (x) => {
-  const t = THREE.MathUtils.clamp(x, 0, 1)
-  return t * t * (3 - 2 * t)
-}
+// 비행 시간(초)
+const ASCEND_SECONDS = 4.6
+const DESCEND_SECONDS = 4.0
+
+// 조감 조작 범위
+const MIN_POLAR = 8 * DEG // 거의 수직으로 내려다보기
+const MAX_POLAR = 72 * DEG // 너무 눕혀서 주변 아파트에 가리지 않게
+const MIN_CAMERA_HEIGHT = 22 // 신관(16m)·본관(18m) 지붕보다 위
+const MIN_DISTANCE = 45
+const AUTO_ROTATE_SPEED = 9 * DEG // 초당 회전(약 40초에 한 바퀴)
+const DAMPING = 9 // 클수록 입력에 빨리 따라감
+
+const clamp = THREE.MathUtils.clamp
+const lerp = THREE.MathUtils.lerp
+// 부드럽게 출발·도착하되 중간에 급가속하지 않는 곡선(사인)
+const easeInOut = (x) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(x, 0, 1))
+const wrapAngle = (a) => a - TAU * Math.round(a / TAU)
 
 /**
  * 경로의 수평 시야각을 현재 화면 비율에 맞는 수직 시야각으로 바꾼다.
@@ -41,29 +43,57 @@ export function frameForAspect(hfovDeg, aspect) {
   return { vfov: (2 * Math.atan(tV)) / DEG, fitScale: Math.max(1, (FIT_COVERAGE * tH) / tHeff) }
 }
 
+/** 카메라 자세를 '주시점 + 구면좌표(방위각·천정각·거리) + 수평 시야각'으로 표현한다. */
+function makeView(target, offset, hfov) {
+  const s = new THREE.Spherical().setFromVector3(offset)
+  return { target: target.clone(), az: s.theta, polar: s.phi, dist: s.radius, hfov }
+}
+
+function copyView(v) {
+  return { target: v.target.clone(), az: v.az, polar: v.polar, dist: v.dist, hfov: v.hfov }
+}
+
 export class CampusScene {
-  constructor(container, { onState, onProgress, onError } = {}) {
+  constructor(container, { onState, onProgress, onError, onAutoRotate } = {}) {
     this.container = container
     this.onState = onState || (() => {})
     this.onProgress = onProgress || (() => {})
     this.onError = onError || (() => {})
+    this.onAutoRotate = onAutoRotate || (() => {})
     this.state = 'loading'
     this.flight = null
-    this.pose = makePose()
+    this.autoRotate = false
     this.clock = new THREE.Clock()
     this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
     this.isCoarse = window.matchMedia?.('(pointer: coarse)').matches ?? false
 
+    this.#initViews()
     this.#initRenderer()
     this.#initScene()
-    this.#initControls()
+    this.#initInput()
     this.#resize()
-    this.#applyPathPose(0)
 
     this.resizeObserver = new ResizeObserver(() => this.#resize())
     this.resizeObserver.observe(container)
     this.renderer.setAnimationLoop(() => this.#tick())
     this.#loadModel()
+  }
+
+  // ---------- 기준 시점 ----------
+  #initViews() {
+    // 첫 화면: camera-path.json 의 첫 프레임 그대로. 바라보는 방향 64m 앞(본관 정면)을 주시점으로 삼는다.
+    const p0 = samplePath(0, makePose())
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(p0.quaternion)
+    const groundTarget = p0.position.clone().addScaledVector(forward, 64)
+    this.groundView = makeView(groundTarget, p0.position.clone().sub(groundTarget), p0.hfov)
+
+    // 조감: camera-path.json 의 마지막 프레임. 이 프레임은 orbitTargetAfterFlight 를 정확히 바라본다.
+    const p1 = samplePath(PATH_END, makePose())
+    this.aerialBase = makeView(ORBIT_TARGET, p1.position.clone().sub(ORBIT_TARGET), p1.hfov)
+    this.homeView = copyView(this.aerialBase)
+
+    this.view = copyView(this.groundView) // 현재
+    this.goal = copyView(this.groundView) // 조감 조작 목표(감쇠해서 따라감)
   }
 
   // ---------- setup ----------
@@ -76,8 +106,9 @@ export class CampusScene {
     r.shadowMap.enabled = true
     r.shadowMap.type = THREE.PCFSoftShadowMap
     r.domElement.className = 'campus-canvas'
-    r.domElement.setAttribute('aria-label', '서울개봉초등학교 3D 캠퍼스 장면')
+    r.domElement.setAttribute('aria-label', '서울개봉초등학교 3D 캠퍼스 장면. 조감에서 방향키로 돌리고 +, - 로 확대·축소')
     r.domElement.setAttribute('role', 'img')
+    r.domElement.tabIndex = 0
     this.container.appendChild(r.domElement)
     this.renderer = r
   }
@@ -90,36 +121,28 @@ export class CampusScene {
     // 해: 남서쪽(운동장 뒤쪽 +Z, -X) 상공. 본관 정면이 밝게, 그림자는 북동쪽으로 부드럽게 떨어진다.
     this.sunDir = new THREE.Vector3(-0.45, 0.78, 0.55).normalize()
 
-    // 하늘(흐린 날 서울 하늘에 가깝게 탁도를 높임)
-    const sky = new Sky()
-    sky.scale.setScalar(4000)
-    const u = sky.material.uniforms
-    u.turbidity.value = 9
-    u.rayleigh.value = 1.1
-    u.mieCoefficient.value = 0.006
-    u.mieDirectionalG.value = 0.78
-    u.sunPosition.value.copy(this.sunDir)
-    scene.add(sky)
-    this.sky = sky
+    const makeSky = (scale) => {
+      const sky = new Sky()
+      sky.scale.setScalar(scale)
+      const u = sky.material.uniforms
+      u.turbidity.value = 9 // 흐린 날 서울 하늘에 가깝게 탁도를 높임
+      u.rayleigh.value = 1.1
+      u.mieCoefficient.value = 0.006
+      u.mieDirectionalG.value = 0.78
+      u.sunPosition.value.copy(this.sunDir)
+      return sky
+    }
+    scene.add(makeSky(4000))
 
     // 하늘로 환경광(IBL) 생성 → 재질 색이 고르게 살아나는 부드러운 자연광
     const pmrem = new THREE.PMREMGenerator(this.renderer)
     const envScene = new THREE.Scene()
-    const envSky = new Sky()
-    envSky.scale.setScalar(1000)
-    Object.assign(envSky.material.uniforms.turbidity, { value: 9 })
-    envSky.material.uniforms.rayleigh.value = 1.1
-    envSky.material.uniforms.mieCoefficient.value = 0.006
-    envSky.material.uniforms.mieDirectionalG.value = 0.78
-    envSky.material.uniforms.sunPosition.value.copy(this.sunDir)
-    envScene.add(envSky)
-    const envRT = pmrem.fromScene(envScene, 0.04)
-    scene.environment = envRT.texture
+    envScene.add(makeSky(1000))
+    scene.environment = pmrem.fromScene(envScene, 0.04).texture
     scene.environmentIntensity = 0.4
     pmrem.dispose()
 
-    const hemi = new THREE.HemisphereLight(0xe4ecf2, 0x8c8068, 0.35)
-    scene.add(hemi)
+    scene.add(new THREE.HemisphereLight(0xe4ecf2, 0x8c8068, 0.35))
 
     const sun = new THREE.DirectionalLight(0xffe9cc, 2.9)
     sun.castShadow = true
@@ -132,27 +155,8 @@ export class CampusScene {
     scene.add(sun.target)
     this.sun = sun
 
-    // 모델 바깥 지면: 지평선까지 이어지도록 넓게 깔고 안개로 하늘과 섞는다.
-    this.hazeColor = new THREE.Color(0xc9ced0)
-    scene.fog = new THREE.Fog(this.hazeColor, 450, 2600)
-  }
-
-  #initControls() {
-    const c = new OrbitControls(this.camera, this.renderer.domElement)
-    c.enabled = false
-    c.enableDamping = true
-    c.dampingFactor = 0.08
-    c.target.copy(ORBIT_TARGET)
-    c.minDistance = 18
-    c.maxDistance = 420
-    c.minPolarAngle = 0.08
-    c.maxPolarAngle = 84 * DEG // 지면 아래로 내려가지 않게
-    c.screenSpacePanning = false // 이동은 지면과 평행하게
-    c.zoomToCursor = !this.isCoarse
-    c.rotateSpeed = this.isCoarse ? 0.7 : 0.9
-    c.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN }
-    c.addEventListener('change', () => this.#clampTarget())
-    this.controls = c
+    // 모델 바깥 지면은 안개로 하늘과 섞는다.
+    scene.fog = new THREE.Fog(0xc9ced0, 450, 2600)
   }
 
   #loadModel() {
@@ -179,9 +183,8 @@ export class CampusScene {
       if (!o.isMesh) return
       o.geometry.computeBoundingBox()
       const bb = o.geometry.boundingBox
-      const height = (bb.max.y - bb.min.y) * Math.abs(o.matrixWorld.elements[5] || 1)
       // 바닥처럼 얇은 면은 그림자를 받기만 하고, 건물·나무·놀이시설은 그림자를 드리운다.
-      o.castShadow = height > 0.35
+      o.castShadow = bb.max.y - bb.min.y > 0.35
       o.receiveShadow = true
       const mats = Array.isArray(o.material) ? o.material : [o.material]
       for (const m of mats) {
@@ -197,8 +200,6 @@ export class CampusScene {
     const box = new THREE.Box3().setFromObject(root)
     this.modelBox = box
     const center = box.getCenter(new THREE.Vector3())
-    const sizeV = box.getSize(new THREE.Vector3())
-    const radius = Math.max(sizeV.x, sizeV.z) * 0.5
 
     // 그림자 카메라: 모델 전체(주변 지면 포함 약 900m)가 아니라 캠퍼스와 맞닿은 블록에 집중해 해상도를 확보
     const s = this.sun.shadow.camera
@@ -214,158 +215,279 @@ export class CampusScene {
     this.sun.position.copy(ORBIT_TARGET).addScaledVector(this.sunDir, 450)
 
     // 모델 주변 지면
-    const groundMat = new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(0.36, 0.355, 0.31, THREE.LinearSRGBColorSpace), roughness: 0.95 })
+    const groundMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color().setRGB(0.36, 0.355, 0.31, THREE.LinearSRGBColorSpace),
+      roughness: 0.95,
+    })
     const ground = new THREE.Mesh(new THREE.CircleGeometry(6000, 64), groundMat)
     ground.rotation.x = -Math.PI / 2
     ground.position.set(center.x, box.min.y - 0.08, center.z)
     ground.receiveShadow = true
     this.scene.add(ground)
 
-    // 조감 이동 범위 제한(대략 캠퍼스와 주변 블록)
-    this.panLimit = {
-      minX: box.min.x - 20,
-      maxX: box.max.x + 20,
-      minZ: box.min.z - 20,
-      maxZ: box.max.z + 20,
-    }
-    this.controls.maxDistance = Math.max(420, radius * 3)
-
     this.#setState('ground')
   }
 
-  // ---------- 카메라 ----------
-  #heightWeight(pathPosition) {
-    return smoothstep((pathPosition.y - START_POSITION.y) / (END_POSITION.y - START_POSITION.y))
+  // ---------- 입력(조감에서만) ----------
+  #initInput() {
+    const el = this.renderer.domElement
+    this.pointers = new Map()
+    this.pinch = null
+
+    el.addEventListener('pointerdown', (e) => {
+      if (this.state !== 'aerial') return
+      try {
+        el.setPointerCapture(e.pointerId)
+      } catch {
+        // 합성 이벤트 등 캡처할 수 없는 포인터는 그냥 진행
+      }
+      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      this.setAutoRotate(false)
+      if (this.pointers.size === 2) this.pinch = { span: this.#span(), dist: this.goal.dist }
+    })
+    el.addEventListener('pointermove', (e) => {
+      const prev = this.pointers.get(e.pointerId)
+      if (!prev || this.state !== 'aerial') return
+      const dx = e.clientX - prev.x
+      const dy = e.clientY - prev.y
+      prev.x = e.clientX
+      prev.y = e.clientY
+      if (this.pointers.size === 1) {
+        // 화면 가로 폭만큼 끌면 약 200° 회전. 끄는 방향으로 학교가 돌아간다.
+        const w = Math.max(el.clientWidth, 1)
+        const h = Math.max(el.clientHeight, 1)
+        this.goal.az -= (dx / w) * Math.PI * 1.1
+        this.goal.polar -= (dy / h) * Math.PI * 0.5
+      } else if (this.pointers.size === 2 && this.pinch) {
+        const span = this.#span()
+        if (span > 0) this.goal.dist = (this.pinch.dist * this.pinch.span) / span
+      }
+    })
+    const release = (e) => {
+      this.pointers.delete(e.pointerId)
+      if (this.pointers.size < 2) this.pinch = null
+    }
+    el.addEventListener('pointerup', release)
+    el.addEventListener('pointercancel', release)
+    el.addEventListener('lostpointercapture', release)
+
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.state !== 'aerial') return
+        e.preventDefault()
+        const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY
+        this.goal.dist *= Math.exp(clamp(dy, -200, 200) * 0.0014)
+        this.setAutoRotate(false)
+      },
+      { passive: false },
+    )
+    el.addEventListener('dblclick', () => this.zoomBy(0.7))
+    el.addEventListener('keydown', (e) => {
+      if (this.state !== 'aerial') return
+      const map = {
+        ArrowLeft: () => this.rotateBy(-30),
+        ArrowRight: () => this.rotateBy(30),
+        ArrowUp: () => (this.goal.polar -= 10 * DEG),
+        ArrowDown: () => (this.goal.polar += 10 * DEG),
+        '+': () => this.zoomBy(0.8),
+        '=': () => this.zoomBy(0.8),
+        '-': () => this.zoomBy(1.25),
+      }
+      const fn = map[e.key]
+      if (fn) {
+        e.preventDefault()
+        this.setAutoRotate(false)
+        fn()
+      }
+    })
   }
 
-  /** 경로 시간 t 의 자세를 현재 화면 비율로 계산해 out(position, quaternion, vfov)에 넣는다. */
-  #framedPathPose(t, out) {
-    samplePath(t, this.pose)
-    const { vfov, fitScale } = frameForAspect(this.pose.hfov, this.aspect)
-    const dolly = 1 + (fitScale - 1) * this.#heightWeight(this.pose.position)
-    out.position.copy(this.pose.position)
-    if (dolly > 1) out.position.sub(ORBIT_TARGET).multiplyScalar(dolly).add(ORBIT_TARGET)
-    out.quaternion.copy(this.pose.quaternion)
-    out.vfov = vfov
-    return out
+  #span() {
+    const [a, b] = [...this.pointers.values()]
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0
   }
 
-  #applyPose(p) {
-    this.camera.position.copy(p.position)
-    this.camera.quaternion.copy(p.quaternion)
-    this.camera.fov = p.vfov
-    this.#updateNear()
+  #maxDistance() {
+    return this.homeView.dist * 1.9
+  }
+
+  #clampGoal() {
+    const g = this.goal
+    g.dist = clamp(g.dist, MIN_DISTANCE, this.#maxDistance())
+    // 가까이 갈수록 덜 눕혀서 카메라가 건물 지붕 아래로 내려가지 않게
+    const maxPolar = Math.min(MAX_POLAR, Math.acos(clamp(MIN_CAMERA_HEIGHT / g.dist, 0, 1)))
+    g.polar = clamp(g.polar, MIN_POLAR, maxPolar)
+  }
+
+  // ---------- 카메라 적용 ----------
+  #applyView(v) {
+    const offset = new THREE.Vector3().setFromSphericalCoords(v.dist, v.polar, v.az)
+    this.camera.position.copy(v.target).add(offset)
+    this.camera.up.set(0, 1, 0)
+    this.camera.lookAt(v.target)
+    this.camera.fov = frameForAspect(v.hfov, this.aspect).vfov
+    const h = Math.max(this.camera.position.y, 1)
+    this.camera.near = clamp(h * 0.004, 0.05, 1.2) // 눈높이에서는 가까운 면, 조감에서는 깊이 정밀도 우선
     this.camera.updateProjectionMatrix()
   }
 
-  #applyPathPose(t) {
-    this.#applyPose(this.#framedPathPose(t, { position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), vfov: 60 }))
+  /** 두 시점 사이를 구면좌표로 보간: 항상 학교를 바라본 채 호를 그리며 오르내린다. */
+  #blendViews(a, b, s, out) {
+    out.target.lerpVectors(a.target, b.target, s)
+    out.az = a.az + wrapAngle(b.az - a.az) * s
+    out.polar = lerp(a.polar, b.polar, s)
+    out.dist = Math.exp(lerp(Math.log(a.dist), Math.log(b.dist), s)) // 거리 변화를 일정한 체감 속도로
+    out.hfov = lerp(a.hfov, b.hfov, s)
+    return out
   }
 
-  #updateNear() {
-    // 눈높이에서는 가까운 면, 조감에서는 깊이 정밀도를 우선
-    const h = Math.max(this.camera.position.y, 1)
-    this.camera.near = THREE.MathUtils.clamp(h * 0.004, 0.05, 1.2)
-  }
-
-  #clampTarget() {
-    if (!this.panLimit) return
-    const t = this.controls.target
-    const l = this.panLimit
-    const before = t.clone()
-    t.x = THREE.MathUtils.clamp(t.x, l.minX, l.maxX)
-    t.z = THREE.MathUtils.clamp(t.z, l.minZ, l.maxZ)
-    t.y = THREE.MathUtils.clamp(t.y, 0, 30)
-    if (!before.equals(t)) this.camera.position.add(t.clone().sub(before))
-  }
-
-  #startFlight(direction) {
-    const from = {
-      position: this.camera.position.clone(),
-      quaternion: this.camera.quaternion.clone(),
-      vfov: this.camera.fov,
+  #startFlight(segments, endState) {
+    this.setAutoRotate(false)
+    this.pointers.clear()
+    this.pinch = null
+    const speed = this.reducedMotion ? 4 : 1
+    this.flight = {
+      segments: segments.map((sg) => ({ ...sg, duration: sg.duration / speed, warp: this.#altitudeWarp(sg.from, sg.to) })),
+      index: 0,
+      elapsed: 0,
+      endState,
     }
-    const speed = (direction > 0 ? 1 : RETURN_SPEED) * (this.reducedMotion ? 3 : 1)
-    this.flight = { direction, elapsed: 0, speed, from, duration: (PATH_END - MOTION_START) / speed }
-    this.controls.enabled = false
-    this.#setState(direction > 0 ? 'ascending' : 'descending')
+  }
+
+  /**
+   * 높이가 크게 바뀌는 구간은 '높이의 로그'가 고르게 변하도록 진행률을 다시 매긴다.
+   * 그냥 보간하면 지면 근처에서는 거의 안 오르다가 중간에 확 솟고, 끝에서는 한참 제자리처럼 보인다.
+   */
+  #altitudeWarp(a, b) {
+    const N = 64
+    const tmp = copyView(a)
+    const logs = []
+    for (let i = 0; i <= N; i++) {
+      this.#blendViews(a, b, i / N, tmp)
+      const y = tmp.target.y + tmp.dist * Math.cos(tmp.polar)
+      logs.push(Math.log(Math.max(y, 0) + 6)) // +6: 눈높이 근처의 작은 높이 변화가 과하게 시간을 먹지 않게
+    }
+    const lo = logs[0]
+    const hi = logs[N]
+    if (Math.abs(hi - lo) < Math.log(1.5)) return null
+    // 높이 증가가 단조라는 가정 아래 정규화 진행률 → 보간 계수 표
+    const norm = logs.map((v) => clamp((v - lo) / (hi - lo), 0, 1))
+    for (let i = 1; i <= N; i++) norm[i] = Math.max(norm[i], norm[i - 1])
+    return (u) => {
+      let i = 1
+      while (i < N && norm[i] < u) i++
+      const span = norm[i] - norm[i - 1]
+      const k = span > 1e-6 ? (u - norm[i - 1]) / span : 0
+      return (i - 1 + clamp(k, 0, 1)) / N
+    }
   }
 
   #updateFlight(dt) {
     const f = this.flight
-    f.elapsed = Math.min(f.elapsed + dt, f.duration)
-    const pathT = f.direction > 0 ? MOTION_START + f.elapsed * f.speed : PATH_END - f.elapsed * f.speed
-    const target = this.#framedPathPose(pathT, { position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), vfov: 60 })
-
-    // 출발 시점이 경로와 다르면(사용자가 돌려 놓은 경우) 처음 잠깐 동안 경로로 합류
-    const w = smoothstep(f.elapsed / Math.min(BLEND_SECONDS, f.duration))
-    target.position.lerpVectors(f.from.position, target.position, w)
-    target.quaternion.slerpQuaternions(f.from.quaternion, target.quaternion, w)
-    target.vfov = THREE.MathUtils.lerp(f.from.vfov, target.vfov, w)
-    this.#applyPose(target)
-
-    if (f.elapsed >= f.duration) {
-      this.flight = null
-      if (f.direction > 0) {
-        this.controls.target.copy(ORBIT_TARGET)
-        this.controls.enabled = true
-        this.controls.update()
-        this.#setState('aerial')
-      } else {
-        this.#applyPathPose(0)
-        this.#setState('ground')
-      }
+    const seg = f.segments[f.index]
+    f.elapsed = Math.min(f.elapsed + dt, seg.duration)
+    const u = easeInOut(f.elapsed / seg.duration)
+    this.#blendViews(seg.from, seg.to, seg.warp ? seg.warp(u) : u, this.view)
+    this.#applyView(this.view)
+    if (f.elapsed < seg.duration) return
+    f.index += 1
+    f.elapsed = 0
+    if (f.index < f.segments.length) return
+    this.flight = null
+    if (f.endState === 'aerial') {
+      this.view = copyView(this.homeView)
+      this.goal = copyView(this.homeView)
+    } else {
+      this.view = copyView(this.groundView)
     }
+    this.#applyView(this.view)
+    this.#setState(f.endState)
   }
 
   // ---------- 공개 API ----------
   showOverview() {
-    if (this.state === 'ground') this.#startFlight(1)
+    if (this.state !== 'ground') return
+    this.#setState('ascending')
+    this.#startFlight([{ from: copyView(this.groundView), to: copyView(this.homeView), duration: ASCEND_SECONDS }], 'aerial')
   }
 
   returnToPlayground() {
-    if (this.state === 'aerial') this.#startFlight(-1)
+    if (this.state !== 'aerial') return
+    this.#setState('descending')
+    const from = copyView(this.view)
+    const home = copyView(this.homeView)
+    home.az = from.az + wrapAngle(home.az - from.az)
+    const segments = []
+    // 돌려 놓은 시점이면 먼저 하늘에서 첫 조감 방향으로 돌아온 뒤 내려간다(건물을 뚫고 지나가지 않게).
+    const turn = Math.abs(home.az - from.az) + Math.abs(home.polar - from.polar) + Math.abs(Math.log(home.dist / from.dist))
+    if (turn > 0.05) segments.push({ from, to: home, duration: clamp(0.5 + turn * 0.6, 0.6, 2.0) })
+    segments.push({ from: home, to: copyView(this.groundView), duration: DESCEND_SECONDS })
+    this.#startFlight(segments, 'ground')
   }
 
-  /** 조감 상태에서 처음 도착한 구도로 되돌린다. */
+  /** 조감에서 처음 도착한 구도로 부드럽게 되돌린다. */
   resetAerialView() {
     if (this.state !== 'aerial') return
-    this.#applyPathPose(PATH_END)
-    this.controls.target.copy(ORBIT_TARGET)
-    this.controls.update()
+    this.setAutoRotate(false)
+    this.goal = copyView(this.homeView)
+    this.goal.az = this.view.az + wrapAngle(this.homeView.az - this.view.az)
+  }
+
+  rotateBy(deg) {
+    if (this.state !== 'aerial') return
+    this.goal.az += deg * DEG
+  }
+
+  zoomBy(factor) {
+    if (this.state !== 'aerial') return
+    this.goal.dist *= factor
+  }
+
+  setAutoRotate(on) {
+    const next = on && this.state === 'aerial'
+    if (next === this.autoRotate) return
+    this.autoRotate = next
+    this.onAutoRotate(next)
   }
 
   /** 확인·테스트용: 비행 없이 바로 해당 상태로 이동 */
   jumpTo(state) {
     this.flight = null
     if (state === 'aerial') {
-      this.#applyPathPose(PATH_END)
-      this.controls.target.copy(ORBIT_TARGET)
-      this.controls.enabled = true
-      this.controls.update()
+      this.view = copyView(this.homeView)
+      this.goal = copyView(this.homeView)
+      this.#applyView(this.view)
       this.#setState('aerial')
     } else {
-      this.controls.enabled = false
-      this.#applyPathPose(0)
+      this.view = copyView(this.groundView)
+      this.#applyView(this.view)
       this.#setState('ground')
     }
   }
 
+  /** 확인용: 오르는 비행의 진행률 s(0~1) 자세로 카메라를 옮긴다 */
+  debugFlightAt(s) {
+    this.flight = null
+    const warp = this.#altitudeWarp(this.groundView, this.homeView)
+    this.#applyView(this.#blendViews(this.groundView, this.homeView, warp(easeInOut(s)), copyView(this.groundView)))
+  }
+
   debugInfo() {
+    const r = (v) => +v.toFixed(2)
     return {
       state: this.state,
-      aspect: this.aspect,
-      fov: this.camera.fov,
-      position: this.camera.position.toArray().map((v) => +v.toFixed(2)),
-      target: this.controls.target.toArray().map((v) => +v.toFixed(2)),
-      modelBox: this.modelBox && { min: this.modelBox.min.toArray(), max: this.modelBox.max.toArray() },
+      aspect: r(this.aspect),
+      fov: r(this.camera.fov),
+      position: this.camera.position.toArray().map(r),
+      view: { az: r(this.view.az / DEG), polar: r(this.view.polar / DEG), dist: r(this.view.dist) },
+      autoRotate: this.autoRotate,
     }
   }
 
   dispose() {
     this.renderer.setAnimationLoop(null)
     this.resizeObserver.disconnect()
-    this.controls.dispose()
     this.scene.traverse((o) => {
       if (o.geometry) o.geometry.dispose()
       const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []
@@ -382,6 +504,7 @@ export class CampusScene {
   // ---------- 내부 ----------
   #setState(s) {
     this.state = s
+    if (s !== 'aerial') this.setAutoRotate(false)
     this.onState(s)
   }
 
@@ -391,21 +514,31 @@ export class CampusScene {
     this.aspect = w / h
     this.renderer.setSize(w, h, false)
     this.camera.aspect = this.aspect
-    if (this.state === 'ground' || this.state === 'loading') {
-      this.#applyPathPose(0)
-    } else if (this.state === 'aerial') {
-      this.camera.fov = frameForAspect(samplePath(PATH_END, this.pose).hfov, this.aspect).vfov
+    // 세로 화면에서는 조감 기준 거리를 늘려 캠퍼스 전체가 들어오게 한다.
+    const { fitScale } = frameForAspect(this.aerialBase.hfov, this.aspect)
+    const prevHome = this.homeView.dist
+    this.homeView.dist = this.aerialBase.dist * fitScale
+    if (this.state === 'aerial' && prevHome > 0) {
+      const k = this.homeView.dist / prevHome
+      this.view.dist *= k
+      this.goal.dist *= k
     }
-    this.camera.updateProjectionMatrix()
+    if (!this.flight) this.#applyView(this.view)
   }
 
   #tick() {
     const dt = Math.min(this.clock.getDelta(), 0.1)
-    if (this.flight) this.#updateFlight(dt)
-    else if (this.state === 'aerial') {
-      this.controls.update()
-      this.#updateNear()
-      this.camera.updateProjectionMatrix()
+    if (this.flight) {
+      this.#updateFlight(dt)
+    } else if (this.state === 'aerial') {
+      if (this.autoRotate) this.goal.az += AUTO_ROTATE_SPEED * dt
+      this.#clampGoal()
+      const a = 1 - Math.exp(-DAMPING * dt)
+      const v = this.view
+      v.az += (this.goal.az - v.az) * a
+      v.polar += (this.goal.polar - v.polar) * a
+      v.dist += (this.goal.dist - v.dist) * a
+      this.#applyView(v)
     }
     this.renderer.render(this.scene, this.camera)
   }
