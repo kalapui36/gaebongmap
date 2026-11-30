@@ -9,6 +9,11 @@ const STATUS = {
   descending: '운동장으로 내려가는 중',
 }
 
+const HINTS = {
+  ground: { touch: '끌어서 둘러보기 · 두 손가락으로 확대 · 두 번 눌러 그쪽으로 걷기', mouse: '끌어서 둘러보기 · 휠로 확대 · 두 번 클릭해 그쪽으로 걷기' },
+  aerial: { touch: '한 손가락으로 끌어 돌리기 · 두 손가락으로 확대', mouse: '끌어서 돌리기 · 휠로 확대 · 두 번 클릭하면 가까이' },
+}
+
 const Icon = ({ d }) => (
   <svg viewBox="0 0 24 24" aria-hidden="true">
     <path d={d} />
@@ -54,6 +59,9 @@ export default function App() {
   const moving = state === 'ascending' || state === 'descending'
   const aerial = state === 'aerial'
   const pct = Math.round(progress * 100)
+  // 눈높이 상태(올라가는 중 포함)와 조감 상태(내려가는 중 포함)에 따라 조작부를 바꾼다
+  const ground = state === 'ground' || state === 'ascending'
+  const usable = state === 'ground' || aerial
 
   return (
     <div className="app" data-state={state}>
@@ -83,36 +91,38 @@ export default function App() {
       )}
 
       <nav className="dock" aria-label="시점 이동">
-        {(aerial || state === 'descending') && (
+        {state !== 'loading' && (
           <>
-            <p className="hint">{isTouch ? '한 손가락으로 끌어 돌리기 · 두 손가락으로 확대' : '끌어서 돌리기 · 휠로 확대 · 두 번 클릭하면 가까이'}</p>
-            <div className="tools" role="group" aria-label="조감 조작">
-              <button type="button" className="tool" onClick={() => s()?.rotateBy(-45)} disabled={!aerial} aria-label="왼쪽으로 돌리기">
+            <p className="hint">{HINTS[ground ? 'ground' : 'aerial'][isTouch ? 'touch' : 'mouse']}</p>
+            <div className="tools" role="group" aria-label={ground ? '눈높이 둘러보기' : '조감 조작'}>
+              <button type="button" className="tool" onClick={() => s()?.rotateBy(-45)} disabled={!usable} aria-label={ground ? '왼쪽 보기' : '왼쪽으로 돌리기'}>
                 <Icon d={ICONS.rotL} />
               </button>
-              <button
-                type="button"
-                className={`tool tool-wide ${spinning ? 'is-on' : ''}`}
-                onClick={() => s()?.setAutoRotate(!spinning)}
-                disabled={!aerial}
-                aria-pressed={spinning}
-                aria-label={spinning ? '자동 회전 멈추기' : '자동 회전'}
-              >
-                <Icon d={spinning ? ICONS.pause : ICONS.play} />
-                <span className="tool-label">{spinning ? '멈추기' : '자동 회전'}</span>
-              </button>
-              <button type="button" className="tool" onClick={() => s()?.rotateBy(45)} disabled={!aerial} aria-label="오른쪽으로 돌리기">
+              {!ground && (
+                <button
+                  type="button"
+                  className={`tool tool-wide ${spinning ? 'is-on' : ''}`}
+                  onClick={() => s()?.setAutoRotate(!spinning)}
+                  disabled={!aerial}
+                  aria-pressed={spinning}
+                  aria-label={spinning ? '자동 회전 멈추기' : '자동 회전'}
+                >
+                  <Icon d={spinning ? ICONS.pause : ICONS.play} />
+                  <span className="tool-label">{spinning ? '멈추기' : '자동 회전'}</span>
+                </button>
+              )}
+              <button type="button" className="tool" onClick={() => s()?.rotateBy(45)} disabled={!usable} aria-label={ground ? '오른쪽 보기' : '오른쪽으로 돌리기'}>
                 <Icon d={ICONS.rotR} />
               </button>
               <span className="tools-sep" aria-hidden="true" />
-              <button type="button" className="tool" onClick={() => s()?.zoomBy(1.3)} disabled={!aerial} aria-label="축소">
+              <button type="button" className="tool" onClick={() => s()?.zoomBy(1.3)} disabled={!usable} aria-label="축소">
                 <Icon d={ICONS.minus} />
               </button>
-              <button type="button" className="tool" onClick={() => s()?.zoomBy(0.75)} disabled={!aerial} aria-label="확대">
+              <button type="button" className="tool" onClick={() => s()?.zoomBy(0.75)} disabled={!usable} aria-label="확대">
                 <Icon d={ICONS.plus} />
               </button>
               <span className="tools-sep" aria-hidden="true" />
-              <button type="button" className="tool" onClick={() => s()?.resetAerialView()} disabled={!aerial} aria-label="처음 구도로">
+              <button type="button" className="tool" onClick={() => s()?.resetView()} disabled={!usable} aria-label={ground ? '처음 자리로' : '처음 구도로'}>
                 <Icon d={ICONS.home} />
               </button>
             </div>

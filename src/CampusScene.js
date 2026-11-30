@@ -20,6 +20,16 @@ const MIN_POLAR = 8 * DEG // 거의 수직으로 내려다보기
 const MAX_POLAR = 72 * DEG // 너무 눕혀서 주변 아파트에 가리지 않게
 const MIN_CAMERA_HEIGHT = 22 // 신관(16m)·본관(18m) 지붕보다 위
 const MIN_DISTANCE = 45
+
+// 운동장 눈높이 둘러보기
+const EYE_HEIGHT = 1.62
+const MIN_PITCH = -35 * DEG
+const MAX_PITCH = 40 * DEG
+const MIN_GROUND_HFOV = 28 // 확대 한계(망원)
+const MAX_GROUND_HFOV = 80
+// 두 번 눌러 걸어갈 수 있는 범위: 운동장 왼쪽 낮은 건물(x≈-31)과 신관(x≈31) 사이, 본관 앞(z≈1)부터 운동장 남쪽 끝까지
+const WALK_AREA = { minX: -28, maxX: 28, minZ: 5, maxZ: 92 }
+const DOUBLE_TAP_MS = 400
 const AUTO_ROTATE_SPEED = 9 * DEG // 초당 회전(약 40초에 한 바퀴)
 const DAMPING = 9 // 클수록 입력에 빨리 따라감
 
@@ -93,6 +103,9 @@ export class CampusScene {
     this.homeView = copyView(this.aerialBase)
 
     this.view = copyView(this.groundView) // 현재
+    this.lookHome = this.#viewToLook(this.groundView)
+    this.look = this.#copyLook(this.lookHome) // 눈높이 현재
+    this.lookGoal = this.#copyLook(this.lookHome) // 눈높이 목표
     this.goal = copyView(this.groundView) // 조감 조작 목표(감쇠해서 따라감)
   }
 
@@ -234,8 +247,18 @@ export class CampusScene {
     this.pointers = new Map()
     this.pinch = null
 
+    this.lastTap = { t: 0, x: 0, y: 0 }
     el.addEventListener('pointerdown', (e) => {
-      if (this.state !== 'aerial') return
+      if (!this.#interactive()) return
+      el.focus({ preventScroll: true })
+      // 두 번 누르기: 조감에서는 가까이, 눈높이에서는 그 자리로 걸어가기
+      const now = performance.now()
+      const isDouble = now - this.lastTap.t < DOUBLE_TAP_MS && Math.hypot(e.clientX - this.lastTap.x, e.clientY - this.lastTap.y) < 30
+      this.lastTap = isDouble ? { t: 0, x: 0, y: 0 } : { t: now, x: e.clientX, y: e.clientY }
+      if (isDouble && this.pointers.size === 0) {
+        if (this.state === 'aerial') this.zoomBy(0.7)
+        else this.#walkTo(e.clientX, e.clientY)
+      }
       try {
         el.setPointerCapture(e.pointerId)
       } catch {
@@ -243,24 +266,31 @@ export class CampusScene {
       }
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
       this.setAutoRotate(false)
-      if (this.pointers.size === 2) this.pinch = { span: this.#span(), dist: this.goal.dist }
+      if (this.pointers.size === 2) this.pinch = { span: this.#span(), dist: this.goal.dist, hfov: this.lookGoal.hfov }
     })
     el.addEventListener('pointermove', (e) => {
       const prev = this.pointers.get(e.pointerId)
-      if (!prev || this.state !== 'aerial') return
+      if (!prev || !this.#interactive()) return
       const dx = e.clientX - prev.x
       const dy = e.clientY - prev.y
       prev.x = e.clientX
       prev.y = e.clientY
-      if (this.pointers.size === 1) {
+      const w = Math.max(el.clientWidth, 1)
+      const h = Math.max(el.clientHeight, 1)
+      if (this.pointers.size === 1 && this.state === 'aerial') {
         // 화면 가로 폭만큼 끌면 약 200° 회전. 끄는 방향으로 학교가 돌아간다.
-        const w = Math.max(el.clientWidth, 1)
-        const h = Math.max(el.clientHeight, 1)
         this.goal.az -= (dx / w) * Math.PI * 1.1
         this.goal.polar -= (dy / h) * Math.PI * 0.5
+      } else if (this.pointers.size === 1) {
+        // 눈높이: 끄는 방향으로 풍경을 잡아당기듯 고개를 돌린다(시야각에 비례해 확대 중에는 천천히).
+        const k = (this.look.hfov * DEG) / w
+        this.lookGoal.yaw += dx * k
+        this.lookGoal.pitch += dy * k
       } else if (this.pointers.size === 2 && this.pinch) {
         const span = this.#span()
-        if (span > 0) this.goal.dist = (this.pinch.dist * this.pinch.span) / span
+        if (span <= 0) return
+        if (this.state === 'aerial') this.goal.dist = (this.pinch.dist * this.pinch.span) / span
+        else this.lookGoal.hfov = (this.pinch.hfov * this.pinch.span) / span
       }
     })
     const release = (e) => {
@@ -274,22 +304,22 @@ export class CampusScene {
     el.addEventListener(
       'wheel',
       (e) => {
-        if (this.state !== 'aerial') return
+        if (!this.#interactive()) return
         e.preventDefault()
         const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY
-        this.goal.dist *= Math.exp(clamp(dy, -200, 200) * 0.0014)
+        this.zoomBy(Math.exp(clamp(dy, -200, 200) * 0.0014))
         this.setAutoRotate(false)
       },
       { passive: false },
     )
-    el.addEventListener('dblclick', () => this.zoomBy(0.7))
     el.addEventListener('keydown', (e) => {
-      if (this.state !== 'aerial') return
+      if (!this.#interactive()) return
+      const aerial = this.state === 'aerial'
       const map = {
         ArrowLeft: () => this.rotateBy(-30),
         ArrowRight: () => this.rotateBy(30),
-        ArrowUp: () => (this.goal.polar -= 10 * DEG),
-        ArrowDown: () => (this.goal.polar += 10 * DEG),
+        ArrowUp: () => (aerial ? (this.goal.polar -= 10 * DEG) : (this.lookGoal.pitch += 8 * DEG)),
+        ArrowDown: () => (aerial ? (this.goal.polar += 10 * DEG) : (this.lookGoal.pitch -= 8 * DEG)),
         '+': () => this.zoomBy(0.8),
         '=': () => this.zoomBy(0.8),
         '-': () => this.zoomBy(1.25),
@@ -301,6 +331,66 @@ export class CampusScene {
         fn()
       }
     })
+  }
+
+  #interactive() {
+    return !this.flight && (this.state === 'aerial' || this.state === 'ground')
+  }
+
+  // ---------- 눈높이 둘러보기 ----------
+  #viewToLook(v) {
+    const offset = new THREE.Vector3().setFromSphericalCoords(v.dist, v.polar, v.az)
+    const pos = v.target.clone().add(offset)
+    const f = offset.clone().negate().normalize()
+    return { pos, yaw: Math.atan2(-f.x, -f.z), pitch: Math.asin(f.y), hfov: v.hfov }
+  }
+
+  #copyLook(l) {
+    return { pos: l.pos.clone(), yaw: l.yaw, pitch: l.pitch, hfov: l.hfov }
+  }
+
+  #lookForward(l) {
+    const c = Math.cos(l.pitch)
+    return new THREE.Vector3(-Math.sin(l.yaw) * c, Math.sin(l.pitch), -Math.cos(l.yaw) * c)
+  }
+
+  /** 눈높이 상태를 비행용 시점(주시점 64m 앞)으로 바꾼다 */
+  #lookToView(l) {
+    const target = l.pos.clone().addScaledVector(this.#lookForward(l), 64)
+    return makeView(target, l.pos.clone().sub(target), l.hfov)
+  }
+
+  #applyLook(l) {
+    this.camera.position.copy(l.pos)
+    this.camera.up.set(0, 1, 0)
+    this.camera.lookAt(l.pos.clone().add(this.#lookForward(l)))
+    this.camera.fov = frameForAspect(l.hfov, this.aspect).vfov
+    this.camera.near = 0.05
+    this.camera.updateProjectionMatrix()
+  }
+
+  #walkTo(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1)
+    const ray = new THREE.Raycaster()
+    ray.setFromCamera(ndc, this.camera)
+    const hit = ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3())
+    if (!hit) return
+    // 너무 먼 곳을 누르면 그 방향으로 최대 40m만
+    const step = hit.sub(this.look.pos).setY(0)
+    if (step.length() > 40) step.setLength(40)
+    const dest = this.lookGoal.pos.clone().add(step)
+    dest.x = clamp(dest.x, WALK_AREA.minX, WALK_AREA.maxX)
+    dest.z = clamp(dest.z, WALK_AREA.minZ, WALK_AREA.maxZ)
+    dest.y = EYE_HEIGHT
+    this.lookGoal.pos.copy(dest)
+    this.onWalk?.()
+  }
+
+  #clampLook() {
+    const g = this.lookGoal
+    g.pitch = clamp(g.pitch, MIN_PITCH, MAX_PITCH)
+    g.hfov = clamp(g.hfov, MIN_GROUND_HFOV, MAX_GROUND_HFOV)
   }
 
   #span() {
@@ -400,6 +490,8 @@ export class CampusScene {
       this.goal = copyView(this.homeView)
     } else {
       this.view = copyView(this.groundView)
+      this.look = this.#copyLook(this.lookHome)
+      this.lookGoal = this.#copyLook(this.lookHome)
     }
     this.#applyView(this.view)
     this.#setState(f.endState)
@@ -409,7 +501,12 @@ export class CampusScene {
   showOverview() {
     if (this.state !== 'ground') return
     this.#setState('ascending')
-    this.#startFlight([{ from: copyView(this.groundView), to: copyView(this.homeView), duration: ASCEND_SECONDS }], 'aerial')
+    const from = this.#lookToView(this.look)
+    const to = copyView(this.homeView)
+    to.az = from.az + wrapAngle(to.az - from.az)
+    // 둘러보다가 많이 돌아섰거나 걸어갔으면 조금 더 여유 있게
+    const extra = clamp(Math.abs(to.az - from.az) / Math.PI + this.look.pos.distanceTo(this.lookHome.pos) / 80, 0, 1.2)
+    this.#startFlight([{ from, to, duration: ASCEND_SECONDS + extra }], 'aerial')
   }
 
   returnToPlayground() {
@@ -426,22 +523,29 @@ export class CampusScene {
     this.#startFlight(segments, 'ground')
   }
 
-  /** 조감에서 처음 도착한 구도로 부드럽게 되돌린다. */
-  resetAerialView() {
+  /** 처음 구도(조감) 또는 처음 자리(눈높이)로 부드럽게 되돌린다. */
+  resetView() {
+    if (this.state === 'ground') {
+      this.lookGoal = this.#copyLook(this.lookHome)
+      this.lookGoal.yaw = this.look.yaw + wrapAngle(this.lookHome.yaw - this.look.yaw)
+      return
+    }
     if (this.state !== 'aerial') return
     this.setAutoRotate(false)
     this.goal = copyView(this.homeView)
     this.goal.az = this.view.az + wrapAngle(this.homeView.az - this.view.az)
   }
 
+  /** 양수면 오른쪽으로 돌린다 */
   rotateBy(deg) {
-    if (this.state !== 'aerial') return
-    this.goal.az += deg * DEG
+    if (this.state === 'aerial') this.goal.az += deg * DEG
+    else if (this.state === 'ground') this.lookGoal.yaw -= deg * DEG
   }
 
+  /** 1보다 작으면 확대 */
   zoomBy(factor) {
-    if (this.state !== 'aerial') return
-    this.goal.dist *= factor
+    if (this.state === 'aerial') this.goal.dist *= factor
+    else if (this.state === 'ground') this.lookGoal.hfov *= factor
   }
 
   setAutoRotate(on) {
@@ -461,7 +565,9 @@ export class CampusScene {
       this.#setState('aerial')
     } else {
       this.view = copyView(this.groundView)
-      this.#applyView(this.view)
+      this.look = this.#copyLook(this.lookHome)
+      this.lookGoal = this.#copyLook(this.lookHome)
+      this.#applyLook(this.look)
       this.#setState('ground')
     }
   }
@@ -481,6 +587,7 @@ export class CampusScene {
       fov: r(this.camera.fov),
       position: this.camera.position.toArray().map(r),
       view: { az: r(this.view.az / DEG), polar: r(this.view.polar / DEG), dist: r(this.view.dist) },
+      look: { pos: this.look.pos.toArray().map(r), yaw: r(this.look.yaw / DEG), pitch: r(this.look.pitch / DEG), hfov: r(this.look.hfov) },
       autoRotate: this.autoRotate,
     }
   }
@@ -523,7 +630,9 @@ export class CampusScene {
       this.view.dist *= k
       this.goal.dist *= k
     }
-    if (!this.flight) this.#applyView(this.view)
+    if (this.flight) return
+    if (this.state === 'ground' || this.state === 'loading') this.#applyLook(this.look)
+    else this.#applyView(this.view)
   }
 
   #tick() {
@@ -539,6 +648,16 @@ export class CampusScene {
       v.polar += (this.goal.polar - v.polar) * a
       v.dist += (this.goal.dist - v.dist) * a
       this.#applyView(v)
+    } else if (this.state === 'ground') {
+      this.#clampLook()
+      const l = this.look
+      const g = this.lookGoal
+      const a = 1 - Math.exp(-DAMPING * dt)
+      l.yaw += (g.yaw - l.yaw) * a
+      l.pitch += (g.pitch - l.pitch) * a
+      l.hfov += (g.hfov - l.hfov) * a
+      l.pos.lerp(g.pos, 1 - Math.exp(-2.6 * dt)) // 걷기는 천천히
+      this.#applyLook(l)
     }
     this.renderer.render(this.scene, this.camera)
   }
