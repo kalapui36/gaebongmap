@@ -1,0 +1,254 @@
+/* 전체 화면 3D 장면 위에 학교 명판 같은 패널 두 개(좌상단 명판, 하단 조작부)를 얹는 구성.
+   하늘·운동장 사진 위에서 읽혀야 하므로 한 가지 어두운 녹회색 톤으로 고정한다. */
+:root {
+  --ink: #15201d;          /* 패널 바탕: 칠판에 가까운 녹회색 */
+  --ink-soft: #22302c;
+  --paper: #f1efe6;        /* 패널 글자 */
+  --muted: #b5bcb2;
+  --ochre: #e0a526;        /* 본관 노란 패널에서 가져온 강조색 */
+  --brick: #b3332e;        /* 본관 빨간 계단실 */
+  --line: rgba(241, 239, 230, 0.16);
+  --font: 'IBM Plex Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', system-ui, sans-serif;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.app {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+.stage {
+  position: absolute;
+  inset: 0;
+  background: #c9ced0;
+}
+
+.campus-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}
+
+/* 명판 */
+.plate {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 16px);
+  left: max(16px, env(safe-area-inset-left, 0px));
+  max-width: min(360px, calc(100% - 32px));
+  padding: 12px 16px 12px 14px;
+  background: color-mix(in srgb, var(--ink) 86%, transparent);
+  border-left: 4px solid var(--ochre);
+  border-radius: 2px 10px 10px 2px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 6px 24px rgba(10, 16, 14, 0.25);
+  pointer-events: none;
+  display: grid;
+  gap: 2px;
+}
+
+.plate-eyebrow {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.plate-title {
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.plate-status {
+  margin: 4px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--paper);
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ochre);
+  flex: none;
+}
+
+.dot.is-moving {
+  background: var(--brick);
+  animation: pulse 0.9s ease-in-out infinite alternate;
+}
+
+@keyframes pulse {
+  from { opacity: 0.35; }
+  to { opacity: 1; }
+}
+
+/* 하단 조작부 */
+.dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 20px);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.dock-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.hint {
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--paper);
+  background: color-mix(in srgb, var(--ink) 70%, transparent);
+  text-align: center;
+}
+
+.btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 22px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font: 600 15px/1 var(--font);
+  cursor: pointer;
+  transition: transform 0.15s ease, background-color 0.15s ease, opacity 0.2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.btn svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.btn-primary {
+  background: var(--ink);
+  color: var(--paper);
+  box-shadow: 0 8px 26px rgba(10, 16, 14, 0.35), inset 0 -3px 0 var(--ochre);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--ink-soft);
+  transform: translateY(-1px);
+}
+
+.btn-quiet {
+  background: color-mix(in srgb, var(--ink) 72%, transparent);
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.btn-quiet:hover:not(:disabled) {
+  background: var(--ink-soft);
+}
+
+.btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.btn:focus-visible {
+  outline: 3px solid var(--ochre);
+  outline-offset: 3px;
+}
+
+/* 로딩 */
+.loader {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding-inline: 24px;
+  background: color-mix(in srgb, var(--ink) 55%, transparent);
+  font-size: 14px;
+  text-align: center;
+}
+
+.loader p {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.loader-bar {
+  width: min(240px, 70vw);
+  height: 4px;
+  background: var(--line);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.loader-bar span {
+  display: block;
+  height: 100%;
+  background: var(--ochre);
+  transition: width 0.2s ease;
+}
+
+.loader.is-error {
+  background: color-mix(in srgb, var(--ink) 85%, transparent);
+}
+
+/* 넓은 가로 화면: 조감에서 화면 아래쪽 놀이시설을 가리지 않도록 조작부를 오른쪽 아래로 */
+@media (min-width: 900px) and (min-aspect-ratio: 5/4) {
+  .dock {
+    left: auto;
+    justify-items: end;
+    padding-right: max(24px, env(safe-area-inset-right, 0px));
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  }
+  .dock-row { justify-content: flex-end; }
+}
+
+@media (max-width: 480px) {
+  .plate-title { font-size: 18px; }
+  .plate { padding: 10px 12px 10px 12px; }
+  .btn { padding: 0 18px; font-size: 15px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot.is-moving { animation: none; }
+  .btn { transition: none; }
+}
