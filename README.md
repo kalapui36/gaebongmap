@@ -2,6 +2,12 @@
 
 React와 Three.js로 만든 캠퍼스 미리보기입니다. 운동장 눈높이에서 시작하고, **전체 보기**를 누르면 같은 3D 공간에서 카메라가 조감으로 올라갑니다. 도착하면 직접 돌려 보고 확대·축소할 수 있으며, **운동장으로 돌아가기**로 다시 내려옵니다.
 
+## 웹 주소
+
+https://kalapui36.github.io/gaebongmap/
+
+`main`에 올라가면 GitHub Actions(`.github/workflows/pages.yml`)가 빌드해서 GitHub Pages로 자동 배포합니다.
+
 ## 실행
 
 ```bash
