@@ -30,6 +30,11 @@ const MAX_GROUND_HFOV = 80
 // 두 번 눌러 걸어갈 수 있는 범위: 운동장 왼쪽 낮은 건물(x≈-31)과 신관(x≈31) 사이, 본관 앞(z≈1)부터 운동장 남쪽 끝까지
 const WALK_AREA = { minX: -28, maxX: 28, minZ: 5, maxZ: 92 }
 const DOUBLE_TAP_MS = 400
+// 키보드 이동 속도
+const WALK_SPEED = 7 // m/s (Shift: 두 배)
+const KEY_TURN_SPEED = 75 * DEG // 초당
+const KEY_ORBIT_SPEED = 60 * DEG
+const KEY_TILT_SPEED = 35 * DEG
 const AUTO_ROTATE_SPEED = 9 * DEG // 초당 회전(약 40초에 한 바퀴)
 const DAMPING = 9 // 클수록 입력에 빨리 따라감
 
@@ -119,7 +124,7 @@ export class CampusScene {
     r.shadowMap.enabled = true
     r.shadowMap.type = THREE.PCFSoftShadowMap
     r.domElement.className = 'campus-canvas'
-    r.domElement.setAttribute('aria-label', '서울개봉초등학교 3D 캠퍼스 장면. 조감에서 방향키로 돌리고 +, - 로 확대·축소')
+    r.domElement.setAttribute('aria-label', '서울개봉초등학교 3D 캠퍼스 장면. 운동장에서는 방향키로 걷고 돌아보며, 조감에서는 방향키로 학교를 돌린다. +, - 로 확대·축소')
     r.domElement.setAttribute('role', 'img')
     r.domElement.tabIndex = 0
     this.container.appendChild(r.domElement)
@@ -312,25 +317,67 @@ export class CampusScene {
       },
       { passive: false },
     )
-    el.addEventListener('keydown', (e) => {
+    // 키보드: 누르고 있는 동안 계속 움직인다. 화면 어디에 초점이 있어도 동작(입력칸 제외).
+    this.keys = new Set()
+    const KEYS = {
+      ArrowUp: 'fwd', KeyW: 'fwd',
+      ArrowDown: 'back', KeyS: 'back',
+      ArrowLeft: 'left', ArrowRight: 'right',
+      KeyA: 'strafeL', KeyD: 'strafeR',
+    }
+    this.onKeyDown = (e) => {
+      if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+      if (e.altKey || e.ctrlKey || e.metaKey) return
       if (!this.#interactive()) return
-      const aerial = this.state === 'aerial'
-      const map = {
-        ArrowLeft: () => this.rotateBy(-30),
-        ArrowRight: () => this.rotateBy(30),
-        ArrowUp: () => (aerial ? (this.goal.polar -= 10 * DEG) : (this.lookGoal.pitch += 8 * DEG)),
-        ArrowDown: () => (aerial ? (this.goal.polar += 10 * DEG) : (this.lookGoal.pitch -= 8 * DEG)),
-        '+': () => this.zoomBy(0.8),
-        '=': () => this.zoomBy(0.8),
-        '-': () => this.zoomBy(1.25),
-      }
-      const fn = map[e.key]
-      if (fn) {
-        e.preventDefault()
+      const k = KEYS[e.code]
+      if (k) {
+        e.preventDefault() // 방향키로 페이지가 스크롤되지 않게
+        this.keys.add(k)
+        this.shiftHeld = e.shiftKey
         this.setAutoRotate(false)
-        fn()
+        return
       }
-    })
+      const zoom = { '+': 0.8, '=': 0.8, '-': 1.25, _: 1.25 }[e.key]
+      if (zoom) {
+        e.preventDefault()
+        this.zoomBy(zoom)
+      }
+    }
+    this.onKeyUp = (e) => {
+      const k = KEYS[e.code]
+      if (k) this.keys.delete(k)
+      this.shiftHeld = e.shiftKey
+    }
+    this.onBlur = () => this.keys.clear()
+    window.addEventListener('keydown', this.onKeyDown)
+    window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('blur', this.onBlur)
+  }
+
+  /** 누르고 있는 키에 따라 이번 프레임의 이동을 적용한다 */
+  #applyKeys(dt) {
+    const k = this.keys
+    if (!k.size) return
+    const axis = (a, b) => (k.has(a) ? 1 : 0) - (k.has(b) ? 1 : 0)
+    if (this.state === 'ground') {
+      // ←/→ 고개 돌리기, ↑/↓·W/S 앞뒤로 걷기, A/D 옆걸음. Shift 를 누르면 두 배 빠르게.
+      this.lookGoal.yaw += axis('left', 'right') * KEY_TURN_SPEED * dt
+      const yaw = this.look.yaw
+      const fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw))
+      const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw))
+      const move = fwd.multiplyScalar(axis('fwd', 'back')).addScaledVector(right, axis('strafeR', 'strafeL'))
+      if (move.lengthSq() > 0) {
+        move.setLength(WALK_SPEED * (this.shiftHeld ? 2 : 1) * dt)
+        const p = this.lookGoal.pos.add(move)
+        p.x = clamp(p.x, WALK_AREA.minX, WALK_AREA.maxX)
+        p.z = clamp(p.z, WALK_AREA.minZ, WALK_AREA.maxZ)
+        this.look.pos.copy(p) // 키로 걸을 때는 지연 없이 바로
+      }
+    } else if (this.state === 'aerial') {
+      // ←/→·A/D 학교 돌리기, ↑/↓·W/S 기울이기
+      this.goal.az += (axis('right', 'left') + axis('strafeR', 'strafeL')) * KEY_ORBIT_SPEED * dt
+      this.goal.polar -= axis('fwd', 'back') * KEY_TILT_SPEED * dt
+    }
   }
 
   #interactive() {
@@ -434,6 +481,7 @@ export class CampusScene {
 
   #startFlight(segments, endState) {
     this.setAutoRotate(false)
+    this.keys.clear()
     this.pointers.clear()
     this.pinch = null
     const speed = this.reducedMotion ? 4 : 1
@@ -595,6 +643,9 @@ export class CampusScene {
   dispose() {
     this.renderer.setAnimationLoop(null)
     this.resizeObserver.disconnect()
+    window.removeEventListener('keydown', this.onKeyDown)
+    window.removeEventListener('keyup', this.onKeyUp)
+    window.removeEventListener('blur', this.onBlur)
     this.scene.traverse((o) => {
       if (o.geometry) o.geometry.dispose()
       const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []
@@ -640,6 +691,7 @@ export class CampusScene {
     if (this.flight) {
       this.#updateFlight(dt)
     } else if (this.state === 'aerial') {
+      this.#applyKeys(dt)
       if (this.autoRotate) this.goal.az += AUTO_ROTATE_SPEED * dt
       this.#clampGoal()
       const a = 1 - Math.exp(-DAMPING * dt)
@@ -649,6 +701,7 @@ export class CampusScene {
       v.dist += (this.goal.dist - v.dist) * a
       this.#applyView(v)
     } else if (this.state === 'ground') {
+      this.#applyKeys(dt)
       this.#clampLook()
       const l = this.look
       const g = this.lookGoal
